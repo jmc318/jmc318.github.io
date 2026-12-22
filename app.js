@@ -1,6 +1,6 @@
 const STORAGE_KEY = 'beachWeatherLocations';
 const CACHE_PREFIX = 'beachWeatherCache_';
-const CACHE_VERSION = 16;
+const CACHE_VERSION = 17;
 const CACHE_MAX_AGE_MS = 30 * 60 * 1000;
 const STEP_HOURS = 3;
 const TIMELINE_STEPS = 56; // 7 days at 3-hour resolution
@@ -173,6 +173,7 @@ function buildTimeline(gridProps) {
   const sky = parseSeries(gridProps.skyCover && gridProps.skyCover.values);
   const windSpeed = parseSeries(gridProps.windSpeed && gridProps.windSpeed.values);
   const windDir = parseSeries(gridProps.windDirection && gridProps.windDirection.values);
+  const windGust = parseSeries(gridProps.windGust && gridProps.windGust.values);
   const pop = parseSeries(gridProps.probabilityOfPrecipitation && gridProps.probabilityOfPrecipitation.values);
   const qpf = parseSeries(gridProps.quantitativePrecipitation && gridProps.quantitativePrecipitation.values);
   const weather = parseSeries(gridProps.weather && gridProps.weather.values);
@@ -216,6 +217,7 @@ function buildTimeline(gridProps) {
       sky: sampleAt(sky, t),
       windMph: (() => { const v = sampleAt(windSpeed, t); return v === null ? null : Math.round(v * 0.621371); })(),
       windDir: degToCompass(sampleAt(windDir, t)),
+      gustMph: (() => { const v = sampleAt(windGust, t); return v === null ? null : Math.round(v * 0.621371); })(),
       pop: sampleAt(pop, t),
       qpfIn: qpfInches,
       // identifies which NOAA rain block this column belongs to (its start
@@ -293,7 +295,7 @@ function formatDayLabel(d) {
   return d.toLocaleDateString('en-US', { weekday: 'short' }) + ' ' + (d.getMonth() + 1) + '/' + d.getDate();
 }
 
-const ROW = { axisTop: 30, temp: 100, humidity: 62, sky: 62, wind: 78, rain: 78, snow: 34, thunder: 34, axisBottom: 24 };
+const ROW = { axisTop: 30, temp: 100, humidity: 62, sky: 62, wind: 100, rain: 78, snow: 34, thunder: 34, axisBottom: 24 };
 const COL_W = 46;
 
 function bandY(rowKey) {
@@ -417,21 +419,53 @@ function buildHourlyChart(timeline) {
     svg += `<text x="${x}" y="${(y + 12).toFixed(1)}" font-size="9" fill="#6a1b9a" font-weight="600" text-anchor="middle">${p.sky}%</text>`;
   });
 
-  // wind line: fixed scale (floor of 30 mph) so ordinary breezes don't look
-  // dramatic just because they're the windiest moment in the current view
+  // wind line (solid grey, filled dots) + gust line (dashed orange, hollow
+  // diamonds). Fixed scale (floor of 30 mph) so ordinary breezes don't look
+  // dramatic just because they're the windiest moment in the current view.
+  // Gust labels sit ABOVE their point ("G25"), wind labels BELOW theirs, so
+  // the two never collide (gusts are always >= sustained wind).
   const wTop = bandY('wind'), wH = ROW.wind;
+  const wPlotTop = wTop + 30, wPlotBottom = wTop + wH - 16, wPlotH = wPlotBottom - wPlotTop;
+  const GUST_COLOR = '#e65100';
+  // only show a gust where it's actually stronger than the sustained wind
+  const gustOf = p => (p.gustMph !== null && p.windMph !== null && p.gustMph > p.windMph) ? p.gustMph : null;
   const windVals = timeline.map(p => p.windMph).filter(v => v !== null);
-  const wMax = Math.max(30, ...windVals);
-  const yForWind = v => wTop + wH - (Math.min(v, wMax) / wMax) * wH;
-  svg += `<text x="4" y="${wTop + 11}" font-size="10" fill="#555">Wind mph</text>`;
+  const gustVals = timeline.map(gustOf).filter(v => v !== null);
+  const wMax = Math.max(30, ...windVals, ...gustVals);
+  const yForWind = v => wPlotBottom - (Math.min(v, wMax) / wMax) * wPlotH;
+  // legend (top-left of the row)
+  svg += `<line x1="6" y1="${wTop + 10}" x2="24" y2="${wTop + 10}" stroke="#455a64" stroke-width="2"/>`;
+  svg += `<circle cx="15" cy="${wTop + 10}" r="2.5" fill="#455a64"/>`;
+  svg += `<text x="28" y="${wTop + 13}" font-size="10" fill="#455a64" font-weight="600">Wind mph</text>`;
+  svg += `<line x1="86" y1="${wTop + 10}" x2="104" y2="${wTop + 10}" stroke="${GUST_COLOR}" stroke-width="2" stroke-dasharray="4 3"/>`;
+  svg += `<path d="M95 ${wTop + 6} L99 ${wTop + 10} L95 ${wTop + 14} L91 ${wTop + 10} Z" fill="#fff" stroke="${GUST_COLOR}" stroke-width="1.5"/>`;
+  svg += `<text x="108" y="${wTop + 13}" font-size="10" fill="${GUST_COLOR}" font-weight="600">Gusts mph (G)</text>`;
+  // gust line first so the sustained-wind line draws on top of it
+  let gustSeg = [];
+  const flushGust = () => {
+    if (gustSeg.length > 1) svg += `<polyline points="${gustSeg.join(' ')}" fill="none" stroke="${GUST_COLOR}" stroke-width="2" stroke-dasharray="5 4"/>`;
+    gustSeg = [];
+  };
+  timeline.forEach((p, i) => {
+    const g = gustOf(p);
+    if (g === null) { flushGust(); return; }
+    gustSeg.push(`${i * COL_W + COL_W / 2},${yForWind(g).toFixed(1)}`);
+  });
+  flushGust();
   const windPts = timeline.map((p, i) => p.windMph === null ? null : `${i * COL_W + COL_W / 2},${yForWind(p.windMph).toFixed(1)}`).filter(Boolean).join(' ');
   svg += `<polyline points="${windPts}" fill="none" stroke="#455a64" stroke-width="2"/>`;
   timeline.forEach((p, i) => {
-    if (p.windMph === null) return;
     const x = i * COL_W + COL_W / 2;
+    const g = gustOf(p);
+    if (g !== null) {
+      const gy = yForWind(g);
+      svg += `<path d="M${x} ${(gy - 4).toFixed(1)} L${x + 4} ${gy.toFixed(1)} L${x} ${(gy + 4).toFixed(1)} L${x - 4} ${gy.toFixed(1)} Z" fill="#fff" stroke="${GUST_COLOR}" stroke-width="1.5"/>`;
+      svg += `<text x="${x}" y="${(gy - 7).toFixed(1)}" font-size="9" fill="${GUST_COLOR}" font-weight="700" text-anchor="middle">G${g}</text>`;
+    }
+    if (p.windMph === null) return;
     const y = yForWind(p.windMph);
     svg += `<circle cx="${x}" cy="${y.toFixed(1)}" r="2.5" fill="#455a64"/>`;
-    svg += `<text x="${x}" y="${(y - 6).toFixed(1)}" font-size="9" fill="#455a64" font-weight="600" text-anchor="middle">${p.windMph}${p.windDir}</text>`;
+    svg += `<text x="${x}" y="${(y + 12).toFixed(1)}" font-size="9" fill="#455a64" font-weight="600" text-anchor="middle">${p.windMph}${p.windDir}</text>`;
   });
 
   // precipitation potential line (probability) + expected amount (label, pinned to row bottom)
@@ -513,7 +547,7 @@ function buildHourlyChart(timeline) {
     <div class="hc-row" style="height:${ROW.temp}px">Temp<br>°F</div>
     <div class="hc-row" style="height:${ROW.humidity}px">Humidity<br>%</div>
     <div class="hc-row" style="height:${ROW.sky}px">Sky<br>cover</div>
-    <div class="hc-row" style="height:${ROW.wind}px">Wind<br>mph</div>
+    <div class="hc-row" style="height:${ROW.wind}px"><div>Wind &amp;<br><span style="color:#e65100;font-weight:600">Gusts</span><br>mph</div></div>
     <div class="hc-row" style="height:${ROW.rain}px">Precip<br>%&nbsp;/&nbsp;in</div>
     <div class="hc-row" style="height:${ROW.snow}px">Snow<br>in</div>
     <div class="hc-row" style="height:${ROW.thunder}px">Thunder<br>%</div>
