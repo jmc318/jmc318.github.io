@@ -1,6 +1,6 @@
 const STORAGE_KEY = 'beachWeatherLocations';
 const CACHE_PREFIX = 'beachWeatherCache_';
-const CACHE_VERSION = 17;
+const CACHE_VERSION = 18;
 const CACHE_MAX_AGE_MS = 30 * 60 * 1000;
 const STEP_HOURS = 3;
 const TIMELINE_STEPS = 56; // 7 days at 3-hour resolution
@@ -793,3 +793,23 @@ document.getElementById('removeBtn').addEventListener('click', () => {
 state.activeId = state.locations[0].id;
 renderTabs();
 renderPanels();
+
+// ---------- self-update ----------
+// iPhone home-screen apps hold on to an old copy of the page. Each time the app
+// opens or comes back to the front, quietly ask the server which version is
+// live (bypassing every cache); if it's newer than this one, reload onto it.
+// The ?v= in the reload address makes it a fresh URL the phone hasn't cached.
+async function checkForUpdate() {
+  try {
+    const res = await fetch('index.html?nc=' + Date.now(), { cache: 'no-store' });
+    const html = await res.text();
+    const m = html.match(/app\.js\?v=(\d+)/);
+    if (m && Number(m[1]) > CACHE_VERSION) {
+      location.replace(location.pathname + '?v=' + m[1]);
+    }
+  } catch (e) { /* offline: keep running the current version */ }
+}
+checkForUpdate();
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') checkForUpdate();
+});
